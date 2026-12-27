@@ -1,0 +1,261 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref } from "vue";
+import { Box, Check, Copy, Download, File, Folder, LogOut, RefreshCw, RotateCcw, Search, Trash2, Upload, X } from "@lucide/vue";
+import { ApiError, auth, request, transfer, type Item, type Session, type Share, type Stats, type Transfer } from "./box";
+
+const publicToken = new URLSearchParams(location.search).get("share") ?? location.pathname.match(/^\/s\/([a-f0-9]{40})(?:\/|$)/i)?.[1];
+const session = ref<Session>(), publicShare = ref<Share>(), stats = ref<Stats>();
+const files = ref<Item[]>([]), shares = ref<Share[]>([]), jobs = ref<Transfer[]>([]);
+const busy = ref(false), sending = ref(false), loading = ref(true), trash = ref(false);
+const notice = ref(""), username = ref(""), password = ref(""), filter = ref(""), sort = ref("recent");
+const selected = ref<number>(), days = ref<number>(), limit = ref<number>();
+const current = computed(() => files.value.find(file => file.id === selected.value));
+const input = ref<HTMLInputElement>();
+let controller: AbortController | undefined;
+let revision = 0;
+const sorted = computed(() => files.value.filter(file => file.name.toLowerCase().includes(filter.value.trim().toLowerCase()))
+  .sort((a, b) => {
+    const name = a.name.localeCompare(b.name, "fr", { numeric: true });
+    const recent = (b.deleted_at || b.created_at).localeCompare(a.deleted_at || a.created_at) || b.id - a.id;
+    switch (sort.value) {
+      case "name": return name;
+      case "reverse": return -name;
+      case "large": return b.size - a.size;
+      case "small": return a.size - b.size;
+      case "old": return -recent;
+      default: return recent;
+    }
+  }));
+
+function size(bytes: number) {
+  const scale = Math.min(4, Math.max(0, Math.floor(Math.log2(bytes || 1) / 10)));
+  return (bytes / (1024 ** scale)).toLocaleString("fr-CH", { maximumFractionDigits: 1 }) + " " + ["o", "Ko", "Mo", "Go", "To"][scale];
+}
+function date(value: string) {
+  return new Date(value.replace(" ", "T")).toLocaleDateString("fr-CH", {dateStyle: "medium"});
+}
+function clear() {
+  revision++;
+  controller?.abort();
+  session.value = undefined;
+  selected.value = undefined;
+  stats.value = undefined;
+  files.value = [];
+  shares.value = [];
+  jobs.value = [];
+  filter.value = "";
+  password.value = "";
+}
+function report(error: unknown) {
+  if (error instanceof ApiError && [401, 403].includes(error.status)) clear();
+  notice.value = error instanceof Error ? error.message : "Opération impossible.";
+}
+async function run(action: () => Promise<void>) {
+  if (busy.value) return;
+  busy.value = true;
+  notice.value = "";
+  try { await action(); }
+  catch (error) { report(error); }
+  finally { busy.value = false; loading.value = false; }
+}
+async function refresh() {
+  const id = ++revision;
+  const data = await request<{files: Item[], stats: Stats}>("list.php" + (trash.value ? "?view=trash" : ""));
+  if (id !== revision) return;
+  files.value = data.files;
+  stats.value = data.stats;
+  if (!current.value) selected.value = undefined;
+  if (current.value && !trash.value) await loadLinks(current.value.id);
+}
+async function start() {
+  if (publicToken) {
+    publicShare.value = (await request<{share: Share}>("share.php?token=" + encodeURIComponent(publicToken))).share;
+    return;
+  }
+  const account = await request<Session>("auth.php?action=status");
+  if (session.value?.user?.id !== account.user?.id || !account.is_admin) clear();
+  session.value = account;
+  if (account.is_admin) await refresh();
+}
+async function login() {
+  const response = await auth.login({ username: username.value.trim(), password: password.value });
+  password.value = "";
+  if (!response.ok) throw Error(response.error || "Connexion refusée.");
+  await start();
+}
+async function logout() {
+  clear();
+  const result = await auth.logout();
+  if (!result.ok) throw Error(result.error || "La déconnexion n’a pas pu être confirmée.");
+}
+function view(bin: boolean) {
+  if (busy.value) return;
+  trash.value = bin;
+  files.value = [];
+  selected.value = undefined;
+  shares.value = [];
+  filter.value = "";
+  void run(refresh);
+}
+async function loadLinks(fileId: number) {
+  const data = await request<{shares: Share[]}>("share.php?id=" + fileId);
+  if (selected.value === fileId) shares.value = data.shares;
+}
+function select(file: Item) {
+  selected.value = file.id;
+  shares.value = [];
+  days.value = limit.value = undefined;
+  if (!trash.value) void loadLinks(file.id).catch(report);
+}
+async function rename(file: Item) {
+  const name = window.prompt("Nouveau nom du fichier", file.name)?.trim();
+  if (!name || name === file.name) return;
+  await request("rename.php", {id: file.id, name});
+  await refresh();
+}
+async function toggleTrash(file: Item) {
+  if (!trash.value && !confirm("Mettre ce fichier à la corbeille ? Ses liens seront révoqués définitivement.")) return;
+  await request("delete.php", {id: file.id, action: trash.value ? "restore" : "delete"});
+  await refresh();
+  notice.value = trash.value ? "Fichier restauré. Les anciens liens restent désactivés." : "Fichier déplacé dans la corbeille.";
+}
+async function link(token?: string) {
+  await request("share.php", token ? {action: "revoke", token} :
+    {action: "create", file_id: selected.value, expires_days: days.value, max_downloads: limit.value});
+  await refresh();
+}
+async function copy(url: string) {
+  await navigator.clipboard.writeText(url);
+  notice.value = "Lien copié.";
+}
+function enqueue(list?: FileList | null) {
+  if (!list || !session.value?.is_admin) return;
+  for (const file of list) jobs.value.push({file, id: crypto.randomUUID().replaceAll("-", ""), offset: 0});
+  if (input.value) input.value.value = "";
+  if (!sending.value) void send();
+}
+async function send() {
+  if (sending.value) return;
+  const local = new AbortController();
+  controller = local;
+  sending.value = true;
+  notice.value = "";
+  try {
+    while (jobs.value.length) {
+      await transfer(jobs.value[0], local.signal);
+      local.signal.throwIfAborted();
+      jobs.value.shift();
+    }
+    notice.value = "Envoi terminé.";
+    await refresh();
+  } catch (error) {
+    if (!local.signal.aborted) report(error);
+  } finally {
+    sending.value = false;
+  }
+}
+let timer: number;
+onMounted(() => {
+  void run(start);
+  if (!publicToken) timer = window.setInterval(() => {
+    if (!document.hidden && session.value?.authenticated && !busy.value) void startPolling();
+  }, 15000);
+});
+async function startPolling() {
+  try { await refresh(); } catch (error) { report(error); }
+}
+onUnmounted(() => { clearInterval(timer); controller?.abort(); });
+</script>
+
+<template>
+  <header><div class="wrap line">
+    <div class="brand"><Box :size="24" />ShinedeBox</div>
+    <div v-if="session?.authenticated" class="line">
+      <span>{{ session.user?.username }}</span>
+      <button aria-label="Se déconnecter" :disabled="busy" @click="run(logout)"><LogOut /></button>
+    </div>
+  </div></header>
+  <main class="wrap">
+    <p v-if="notice" role="status" class="notice">{{ notice }}</p>
+    <p v-if="loading">Chargement…</p>
+    <section v-else-if="publicToken" class="panel narrow">
+      <template v-if="publicShare?.file">
+        <File :size="30"/><h1>{{ publicShare.file.name }}</h1>
+        <p>{{ size(publicShare.file.size) }}</p>
+        <a class="primary" :href="publicShare.download_url" rel="noreferrer"><Download />Télécharger</a>
+      </template>
+      <h1 v-else>Lien indisponible</h1>
+    </section>
+    <form v-else-if="!session?.authenticated" class="panel narrow" @submit.prevent="run(login)">
+      <h1>Connexion</h1>
+      <label>Identifiant<input v-model="username" autocomplete="username" required /></label>
+      <label>Mot de passe<input v-model="password" type="password" autocomplete="current-password" required /></label>
+      <button class="primary" :disabled="busy">Se connecter</button>
+    </form>
+    <section v-else-if="!session.is_admin" class="panel narrow"><h1>Accès restreint</h1><p>Votre compte n’a pas accès aux fichiers.</p></section>
+    <template v-else>
+      <section class="heading line">
+        <div>
+          <h1>{{ trash ? "Corbeille" : "Fichiers" }}</h1>
+          <p v-if="trash">La restauration vérifie le fichier et laisse les anciens liens désactivés.</p>
+          <p v-else-if="stats">{{ stats.file_count }} fichiers · {{ size(stats.total_size) }} · {{ stats.active_share_count }} liens actifs · {{ stats.total_downloads }} téléchargements</p>
+        </div>
+        <div class="line">
+          <button :disabled="busy" @click="view(!trash)"><Folder v-if="trash"/><Trash2 v-else/>{{ trash ? "Fichiers" : "Corbeille" }}</button>
+          <input ref="input" type="file" hidden multiple @change="enqueue(input?.files)"/>
+          <button v-if="!trash" class="primary" @click="input?.click()"><Upload />Importer</button>
+        </div>
+      </section>
+      <section v-if="jobs.length" class="panel transfer" aria-live="polite">
+        <span>{{ jobs[0].file.name }} · {{ size(jobs[0].offset) }} / {{ size(jobs[0].file.size) }}</span>
+        <progress :value="jobs[0].offset" :max="jobs[0].file.size || 1"></progress>
+        <button v-if="sending" @click="controller?.abort()">Pause</button>
+        <template v-else><button @click="send">Reprendre</button><button @click="jobs.shift()">Annuler</button></template>
+      </section>
+      <div class="desk" :class="{split: current}">
+        <section class="panel shelf" @dragover.prevent @drop.prevent="enqueue($event.dataTransfer?.files)">
+          <div class="toolbar">
+            <label class="search"><Search /><input v-model="filter" aria-label="Rechercher" placeholder="Rechercher un fichier"/></label>
+            <select v-model="sort" aria-label="Trier">
+              <option value="recent">Plus récents</option><option value="old">Plus anciens</option>
+              <option value="name">Nom A–Z</option><option value="reverse">Nom Z–A</option>
+              <option value="large">Plus lourds</option><option value="small">Plus légers</option>
+            </select>
+            <button aria-label="Actualiser" :disabled="busy" @click="run(refresh)"><RefreshCw /></button>
+          </div>
+          <p v-if="!trash && !filter" class="drop">Glissez vos fichiers ici ou utilisez le bouton Importer.</p>
+          <button v-for="file in sorted" :key="file.id" class="row" :aria-pressed="file.id === selected" @click="select(file)">
+            <File/><strong>{{ file.name }}</strong><span>{{ size(file.size) }}</span>
+            <span>{{ date(file.deleted_at || file.created_at) }}</span>
+          </button>
+          <p v-if="!sorted.length" class="empty">{{ filter ? "Aucun résultat" : "Aucun fichier" }}</p>
+        </section>
+        <aside v-if="current" class="panel">
+          <div class="line"><h2>{{ current.name }}</h2><button aria-label="Fermer" @click="selected = undefined"><X /></button></div>
+          <p>{{ current.owner_username || "Compte supprimé" }} · {{ size(current.size) }} · {{ current.download_count }} téléchargements</p>
+          <button v-if="trash" class="primary" :disabled="busy" @click="run(() => toggleTrash(current!))"><RotateCcw />Restaurer</button>
+          <template v-else>
+            <div class="actions">
+              <a :href="current.download_url" class="primary"><Download />Télécharger</a>
+              <button :disabled="busy" @click="run(() => rename(current!))">Renommer</button>
+              <button :disabled="busy" aria-label="Mettre à la corbeille" @click="run(() => toggleTrash(current!))"><Trash2 /></button>
+            </div>
+            <form @submit.prevent="run(() => link())">
+              <h3>Partager</h3>
+              <label>Validité en jours<input v-model.number="days" type="number" min="1" max="3650" placeholder="Sans expiration" /></label>
+              <label>Téléchargements maximum<input v-model.number="limit" type="number" min="1" max="1000000" placeholder="Sans limite" /></label>
+              <button :disabled="busy"><Check/>Créer un lien public</button>
+            </form>
+            <div v-for="share in shares" :key="share.token" class="share">
+              <p>{{ !share.is_active ? "Révoqué" : share.is_usable ? "Actif" : "Inactif" }} · {{ share.download_count }} / {{ share.max_downloads || "∞" }} · {{ share.expires_at ? date(share.expires_at) : "Sans expiration" }}</p>
+              <div v-if="share.is_usable" class="actions">
+                <button :disabled="busy" @click="run(() => copy(share.share_url))"><Copy />Copier</button>
+                <button :disabled="busy" @click="run(() => link(share.token))">Révoquer</button>
+              </div>
+            </div>
+          </template>
+        </aside>
+      </div>
+    </template>
+  </main>
+</template>

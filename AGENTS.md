@@ -16,7 +16,7 @@ modification.
 
 ## Role
 
-Frontend statique de ShinedeBox. Il consomme `https://api.shinederu.ch/box/` et
+Frontend Vue 3, TypeScript strict et Vite de ShinedeBox. Il consomme `https://api.shinederu.ch/box/` et
 `https://api.shinederu.ch/auth/`, mais ne possede ni la DB, ni le stockage, ni
 les permissions.
 
@@ -50,8 +50,7 @@ demande explicite.
 
 - Travailler sur `main`.
 - Faire `git pull --rebase` avant modification.
-- Aucun build n'est necessaire.
-- Verifier `script.js` avec `node --check script.js`.
+- Installer le lockfile avec `npm ci` et exécuter `npm run build` puis `npm run test:ui`.
 - Ne jamais ajouter de secret cote frontend.
 - Garder `Nginx/` comme reference source uniquement.
 - Ne pas creer de stockage utilisateur sous le frontend public.
@@ -68,26 +67,5 @@ demande explicite.
 
 ## Deploiement
 
-Deploy frontend seulement:
-
-```powershell
-Copy-Item -LiteralPath index.html,script.js,style.css -Destination P:\PROD\ShinedeBox -Force
-```
-
-`P:\PROD\ShinedeBox` ne doit contenir que les fichiers publics necessaires.
-Ne pas deployer README, AGENTS, `.git`, `.github`, `Nginx`, `.env`, caches,
-tests, brouillons, `uploads` ou fichiers de dev.
-
-## Verification de fin
-
-```powershell
-node --check P:\DEV\GitHub\App-ShinedeBox\script.js
-git -c safe.directory=* -C P:\DEV\GitHub\App-ShinedeBox status --short --branch
-```
-
-Si un deploiement a ete fait:
-
-```powershell
-node --check P:\PROD\ShinedeBox\script.js
-Get-ChildItem -LiteralPath P:\PROD\ShinedeBox -Force
-```
+Déployer uniquement le contenu de `dist/`, avec les ressources avant le HTML.
+Les détails des tests, du client Auth livré avec le dépôt et des routes publiques sont dans le README.
