@@ -3,12 +3,28 @@ import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 import { Box, Check, Copy, Download, File, Folder, LogOut, RefreshCw, RotateCcw, Search, Trash2, Upload, X } from "@lucide/vue";
 import { ApiError, auth, request, transfer, type Item, type Session, type Share, type Stats } from "./box";
 import { forget, type Transfer } from "./resume";
+import { AuthField, AuthForm, createAuthSession, useAuthForm } from "@shinederu/auth-vue";
 
 const publicToken = new URLSearchParams(location.search).get("share") ?? location.pathname.match(/^\/s\/([a-f0-9]{40})(?:\/|$)/i)?.[1];
 const session = ref<Session>(), publicShare = ref<Share>(), stats = ref<Stats>();
 const files = shallowRef<Item[]>([]), shares = shallowRef<Share[]>([]), jobs = ref<Transfer[]>([]);
 const busy = ref(false), sending = ref(false), loading = ref(true), trash = ref(false);
-const notice = ref(""), username = ref(""), password = ref(""), filter = ref(""), sort = ref("recent");
+const notice = ref(""), filter = ref(""), sort = ref("recent");
+const { username, password, login: signIn } = useAuthForm(auth);
+const unavailable = ref(false), retryLogout = ref(false);
+let identityRevision = 0;
+const identity = createAuthSession(auth, {
+  onExpired() {
+    if (!publicToken && session.value?.authenticated) {
+      clear();
+      notice.value = "Session terminée. Reconnectez-vous pour accéder à vos fichiers.";
+    }
+  },
+  async onResume() {
+    if (!publicToken && !retryLogout.value) await start().catch(report);
+  },
+});
+let stopSession: (() => void) | undefined;
 const selected = ref<number>(), days = ref<number>(), limit = ref<number>();
 const input = ref<HTMLInputElement>();
 let controller: AbortController | undefined;
@@ -48,6 +64,7 @@ function date(value: string) {
   return Number.isNaN(day.getTime()) ? day.toString() : dates.format(day);
 }
 function clear() {
+  identityRevision++;
   revision++;
   linkRevision++;
   controller?.abort();
@@ -56,6 +73,7 @@ function clear() {
   stats.value = undefined;
   files.value = [];
   jobs.value = [];
+  username.value = "";
   filter.value = "";
   password.value = "";
 }
@@ -91,21 +109,33 @@ async function start() {
     publicShare.value = (await request<{share: Share}>("share.php?token=" + encodeURIComponent(publicToken))).share;
     return;
   }
-  const account = await request<Session>("auth.php?action=status");
+  const id = ++identityRevision;
+  let account: Session;
+  try {
+    account = await request<Session>("auth.php?action=status", undefined, AbortSignal.timeout(15000));
+  } catch (error) {
+    if (id !== identityRevision) return;
+    clear();
+    unavailable.value = !(error instanceof ApiError && [401, 403].includes(error.status));
+    if (unavailable.value) throw Error("Session impossible à vérifier. Réessayez dans un instant.");
+    return;
+  }
+  if (id !== identityRevision) return;
+  unavailable.value = false;
   if (session.value?.user?.id !== account.user?.id || !account.is_admin) clear();
   session.value = account;
   if (account.authenticated && account.is_admin) await refresh();
 }
 async function login() {
-  const response = await auth.login({ username: username.value.trim(), password: password.value });
-  password.value = "";
+  const response = await signIn();
   if (!response.ok) throw Error(response.error || "Connexion refusée.");
   await start();
 }
 async function logout() {
   clear();
-  const result = await auth.logout();
-  if (!result.ok) throw Error(result.error || "La déconnexion n’a pas pu être confirmée.");
+  const result = await identity.logout();
+  retryLogout.value = !result.ok && result.status !== 401;
+  if (retryLogout.value) throw Error("Déconnexion non confirmée. La session peut rester ouverte.");
 }
 function view(bin: boolean) {
   if (busy.value) return;
@@ -190,6 +220,7 @@ async function send() {
 let timer: number;
 let polling = false;
 onMounted(() => {
+  stopSession = identity.start();
   void run(start);
   if (!publicToken) timer = window.setInterval(startPolling, 15000);
 });
@@ -199,7 +230,7 @@ async function startPolling() {
   try { await refresh(); } catch (error) { report(error); }
   finally { polling = false; }
 }
-onUnmounted(() => { clearInterval(timer); controller?.abort(); });
+onUnmounted(() => { stopSession?.(); clearInterval(timer); controller?.abort(); });
 </script>
 
 <template>
@@ -221,12 +252,17 @@ onUnmounted(() => { clearInterval(timer); controller?.abort(); });
       </template>
       <h1 v-else>Lien indisponible</h1>
     </section>
-    <form v-else-if="!session?.authenticated" class="panel narrow" @submit.prevent="run(login)">
+    <section v-else-if="retryLogout || unavailable" class="panel narrow">
+      <button class="primary" :disabled="busy" @click="run(retryLogout ? logout : start)">
+        {{ retryLogout ? "Réessayer la déconnexion" : "Réessayer" }}
+      </button>
+    </section>
+    <AuthForm v-else-if="!session?.authenticated" class="panel narrow" :pending="busy" @submit="run(login)">
       <h1>Connexion</h1>
-      <label>Identifiant<input v-model="username" autocomplete="username" required /></label>
-      <label>Mot de passe<input v-model="password" type="password" autocomplete="current-password" required /></label>
+      <label>Identifiant<AuthField v-model="username" kind="username" /></label>
+      <label>Mot de passe<AuthField v-model="password" kind="password" /></label>
       <button class="primary" :disabled="busy">Se connecter</button>
-    </form>
+    </AuthForm>
     <section v-else-if="!session.is_admin" class="panel narrow"><h1>Accès restreint</h1><p>Votre compte n’a pas accès aux fichiers.</p></section>
     <template v-else>
       <section class="heading line">

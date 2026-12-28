@@ -1,7 +1,7 @@
 # ShinedeBox
 
 L’interface Vue 3, TypeScript strict et Vite sert la bibliothèque commune et les pages publiques de téléchargement.
-Le client Auth Core 0.3.0 est fourni dans `packages/` avec son intégrité verrouillée par npm.
+Les paquets Auth Core et Auth Vue 0.4.0 sont fournis dans `packages/` avec leur intégrité verrouillée par npm. Auth Vue fournit le formulaire, la notification de déconnexion et la resynchronisation passive de l’identité au retour sur la page. Les liens publics conservent un parcours indépendant. En cas d’erreur du service, réessayer la vérification ou la déconnexion depuis le bouton proposé.
 La session commune utilise le cookie `sid`. Seule l’API Box contrôle `box.files.manage`.
 
 La session commune expire après sept jours d’inactivité. Auth Core signale à l’API Auth l’ouverture visible et les interactions de l’utilisateur via `sessionActivity`, y compris sur les pages de partage public. L’actualisation automatique des listes et le transfert des blocs ne prolongent pas la session.

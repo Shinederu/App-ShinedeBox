@@ -334,3 +334,52 @@ test("filtering clears hidden selections, including after refresh and in trash",
   await page.getByText("Archive.txt", {exact:true}).waitFor();
   assert.equal(await panel.count(), 0);
 });
+
+test("a failed status or logout is retryable and confirmed logout clears the other tab", async t => {
+  const browser = await chromium.launch({executablePath:process.env.CHROME_BIN});
+  t.after(() => browser.close());
+  const context = await browser.newContext({serviceWorkers:"block"});
+  context.setDefaultTimeout(6000);
+  const local = "https://ui.example.test";
+  const headers = {"Access-Control-Allow-Origin":local,"Access-Control-Allow-Credentials":"true",
+    "Access-Control-Allow-Methods":"POST, GET, OPTIONS","Access-Control-Allow-Headers":"content-type"};
+  let statusUnavailable = true, logoutUnavailable = true, connected = true;
+  await context.route("**/*", async route => {
+    const req = route.request();
+    const url = new URL(req.url());
+    if (url.origin === local) {
+      if (url.pathname === "/") return route.fulfill({path:"dist/index.html"});
+      if (/^\/assets\/[\w.-]+$/.test(url.pathname)) return route.fulfill({path:"dist"+url.pathname});
+      return route.abort();
+    }
+    if (req.method()==="OPTIONS") return route.fulfill({headers,status:204});
+    const action = url.searchParams.get("action") ?? req.postDataJSON()?.action;
+    const ok = data => route.fulfill({headers,json:{success:true,data}});
+    const down = () => route.fulfill({headers,status:503,json:{success:false}});
+    if (action==="sessionActivity") return ok({active:connected});
+    if (action==="status") return statusUnavailable ? down() :
+      ok({authenticated:connected, is_admin:connected, user:connected ? {id:4,username:"Demo"} : null});
+    if (action==="logout") {
+      if (logoutUnavailable) return down();
+      connected=false;
+      return ok({});
+    }
+    if (url.pathname.endsWith("list.php")) return ok({files:[],stats:{file_count:0,total_size:0}});
+    return route.abort();
+  });
+  const one = await context.newPage(), two = await context.newPage();
+  await one.goto(local);
+  await one.getByText(/Session impossible à vérifier/).waitFor();
+  statusUnavailable=false;
+  await one.getByRole("button",{name:"Réessayer"}).click();
+  await one.getByText("Demo").waitFor();
+  await two.goto(local);
+  await two.getByLabel("Se déconnecter").click();
+  await two.getByText(/Déconnexion non confirmée/).waitFor();
+  assert.equal(await one.getByText("Demo").count(),1);
+  logoutUnavailable=false;
+  await two.getByRole("button",{name:"Réessayer la déconnexion"}).click();
+  await one.getByLabel("Identifiant").waitFor();
+  assert.equal(await one.getByText("Demo").count(),0);
+  assert.equal(connected,false);
+});
