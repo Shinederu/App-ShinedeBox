@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, shallowRef } from "vue";
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 import { Box, Check, Copy, Download, File, Folder, LogOut, RefreshCw, RotateCcw, Search, Trash2, Upload, X } from "@lucide/vue";
 import { ApiError, auth, request, transfer, type Item, type Session, type Share, type Stats } from "./box";
 import { forget, type Transfer } from "./resume";
@@ -10,7 +10,6 @@ const files = shallowRef<Item[]>([]), shares = shallowRef<Share[]>([]), jobs = r
 const busy = ref(false), sending = ref(false), loading = ref(true), trash = ref(false);
 const notice = ref(""), username = ref(""), password = ref(""), filter = ref(""), sort = ref("recent");
 const selected = ref<number>(), days = ref<number>(), limit = ref<number>();
-const current = computed(() => files.value.find(file => file.id === selected.value));
 const input = ref<HTMLInputElement>();
 let controller: AbortController | undefined;
 let revision = 0;
@@ -33,6 +32,13 @@ const sorted = computed(() => {
   }
 });
 
+const current = computed(() =>
+  selected.value === undefined ? undefined : sorted.value.find(file => file.id === selected.value)
+);
+watch(current, file => {
+  if (!file && selected.value !== undefined) select();
+});
+
 function size(bytes: number) {
   const scale = Math.min(4, Math.max(0, Math.floor(Math.log2(bytes || 1) / 10)));
   return sizes.format(bytes / (1024 ** scale)) + " " + ["o", "Ko", "Mo", "Go", "To"][scale];
@@ -46,10 +52,9 @@ function clear() {
   linkRevision++;
   controller?.abort();
   session.value = undefined;
-  selected.value = undefined;
+  select();
   stats.value = undefined;
   files.value = [];
-  shares.value = [];
   jobs.value = [];
   filter.value = "";
   password.value = "";
@@ -79,7 +84,6 @@ async function refresh() {
   if (!Array.isArray(data?.files)) throw Error("La liste de fichiers est indisponible.");
   files.value = data.files;
   stats.value = data.stats;
-  if (!current.value) selected.value = undefined;
   if (current.value && !trash.value) await loadLinks(current.value.id);
 }
 async function start() {
@@ -107,8 +111,7 @@ function view(bin: boolean) {
   if (busy.value) return;
   trash.value = bin;
   files.value = [];
-  selected.value = undefined;
-  shares.value = [];
+  select();
   filter.value = "";
   void run(refresh);
 }
@@ -121,11 +124,11 @@ async function loadLinks(fileId: number) {
     if (id === linkRevision && selected.value === fileId) throw error;
   }
 }
-function select(file: Item) {
-  selected.value = file.id;
+function select(file?: Item) {
+  selected.value = file?.id;
   shares.value = [];
   days.value = limit.value = undefined;
-  if (!trash.value) void loadLinks(file.id).catch(report);
+  if (file && !trash.value) void loadLinks(file.id).catch(report);
 }
 async function rename(file: Item) {
   const name = window.prompt("Nouveau nom du fichier", file.name)?.trim();
@@ -149,7 +152,12 @@ async function copy(url: string) {
   notice.value = "Lien copié.";
 }
 function enqueue(list?: FileList | null) {
-  if (!list || !session.value?.is_admin) return;
+  if (!list?.length || !session.value?.is_admin) return;
+  if (trash.value) {
+    if (input.value) input.value.value = "";
+    notice.value = "Pour importer des fichiers, revenez à « Fichiers ».";
+    return;
+  }
   const owner = Number(session.value.user?.id);
   for (const file of list) jobs.value.push({file, owner, id: crypto.randomUUID().replaceAll("-", ""), offset: 0});
   if (input.value) input.value.value = "";
@@ -258,7 +266,7 @@ onUnmounted(() => { clearInterval(timer); controller?.abort(); });
           <p v-if="!sorted.length" class="empty">{{ filter ? "Aucun résultat" : "Aucun fichier" }}</p>
         </section>
         <aside v-if="current" class="panel">
-          <div class="line"><h2>{{ current.name }}</h2><button aria-label="Fermer" @click="selected = undefined"><X /></button></div>
+          <div class="line"><h2>{{ current.name }}</h2><button aria-label="Fermer" @click="select()"><X /></button></div>
           <p>{{ current.owner_username || "Compte supprimé" }} · {{ size(current.size) }} · {{ current.download_count }} téléchargements</p>
           <button v-if="trash" class="primary" :disabled="busy" @click="run(() => toggleTrash(current!))"><RotateCcw />Restaurer</button>
           <template v-else>

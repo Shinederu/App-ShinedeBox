@@ -231,3 +231,106 @@ test("sorts, filters and polls only for authorized users without browser storage
   await page.evaluate(() => window.poll());
   assert.equal(lists, 3);
 });
+
+async function openLibrary(t, handlers, width) {
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ serviceWorkers: "block", viewport: {width, height: 850} });
+  page.setDefaultTimeout(5000);
+  const local = "https://ui.example.test";
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  t.after(() => assert.deepEqual(errors, []));
+  await page.route("**/*", async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const path = url.pathname;
+    if (url.origin === local && path === "/") return route.fulfill({path: "dist/index.html"});
+    if (url.origin === local && /^\/assets\/[\w.-]+$/.test(path)) return route.fulfill({path: "dist" + path});
+    const headers = {"Access-Control-Allow-Origin": local, "Access-Control-Allow-Credentials": "true"};
+    const reply = data => route.fulfill({headers, json: {success: true, data}});
+    if (path.startsWith("/auth/") && request.postDataJSON()?.action === "sessionActivity") return reply({active:true});
+    if (path.endsWith("/auth.php")) return reply({authenticated: true, is_admin: true, user: {id: 1, username: "Test"}});
+    if (path.endsWith("/list.php")) return reply({files: handlers.files?.(url.searchParams.has("view")) ?? []});
+    if (path.endsWith("/share.php")) return reply({shares: []});
+    if (path.endsWith("/upload.php") && handlers.upload) return reply(await handlers.upload(request));
+    return route.abort();
+  });
+  await page.goto(local);
+  await page.getByRole("button", {name: "Importer"}).waitFor();
+  return page;
+}
+
+test("trash rejects new imports without interrupting the current transfer", async t => {
+  const names = [];
+  let finish;
+  const pending = new Promise(resolve => { finish = resolve; });
+  const page = await openLibrary(t, {
+    async upload(request) {
+      const form = await new Response(request.postDataBuffer(), {headers: {
+        "Content-Type": request.headers()["content-type"],
+      }}).formData();
+      names.push(form.get("name"));
+      await pending;
+      return {offset: 3, file: {id: 1}};
+    },
+  }, 1280);
+  const drop = async name => {
+    const dataTransfer = await page.evaluateHandle(name => {
+      const data = new DataTransfer();
+      data.items.add(new File(["abc"], name, {type: "text/plain"}));
+      return data;
+    }, name);
+    await page.locator(".shelf").dispatchEvent("drop", {dataTransfer});
+    await dataTransfer.dispose();
+  };
+  const started = page.waitForRequest(request => request.url().endsWith("/upload.php"));
+  await drop("ok.txt");
+  await started;
+  await page.getByRole("button", {name: "Corbeille"}).click();
+  await page.getByRole("heading", {name: "Corbeille"}).waitFor();
+  await drop("blocked.txt");
+  const notice = page.getByRole("status");
+  await notice.filter({hasText: /revenez à « Fichiers »/}).waitFor();
+  await page.locator('input[type="file"]').setInputFiles({name:"picker.txt", mimeType:"text/plain", buffer:Buffer.from("abc")});
+  await page.getByRole("button", {name: "Pause"}).waitFor();
+  finish();
+  await page.getByText("Envoi terminé.").waitFor();
+  assert.deepEqual(names, ["ok.txt"]);
+  await drop("blocked-again.txt");
+  await notice.filter({hasText: /revenez à « Fichiers »/}).waitFor();
+  assert.equal(await page.locator(".transfer").count(), 0);
+  await page.getByRole("button", {name: "Fichiers"}).click();
+  await drop("next.txt");
+  await page.getByText("Envoi terminé.").waitFor();
+  assert.deepEqual(names, ["ok.txt", "next.txt"]);
+});
+
+test("filtering clears hidden selections, including after refresh and in trash", async t => {
+  const file = {id: 1, name: "Note.txt", size: 3, created_at: "2026-01-01", download_count: 0};
+  const page = await openLibrary(t, {files: () => [file]}, 390);
+  const filter = page.getByLabel("Rechercher");
+  const panel = page.locator("aside");
+  const row = page.locator(".row");
+  for (const trash of [false, true]) {
+    if (trash) await page.getByRole("button", {name: "Corbeille"}).click();
+    await row.click();
+    await filter.fill(" NOTE ");
+    assert.equal(await panel.isVisible(), true);
+    await filter.fill("absent");
+    await page.getByText("Aucun résultat").waitFor();
+    assert.equal(await panel.count(), 0);
+    await filter.fill("");
+    assert.equal(await row.getAttribute("aria-pressed"), "false");
+    assert.equal(await panel.count(), 0);
+  }
+  await page.getByRole("button", {name: "Fichiers"}).click();
+  await row.click();
+  await filter.fill("note");
+  file.name = "Archive.txt";
+  await page.getByLabel("Actualiser").click();
+  await page.getByText("Aucun résultat").waitFor();
+  await filter.fill("");
+  await page.getByText("Archive.txt", {exact:true}).waitFor();
+  assert.equal(await panel.count(), 0);
+});

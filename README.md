@@ -25,6 +25,8 @@ Le dossier Nginx sert de référence. Garder les fichiers utilisateurs et les se
 - `POST rename.php` renomme. `POST delete.php` déplace à la corbeille ou restaure avec `action=restore`. La restauration laisse les anciens liens désactivés.
 - `GET share.php` accepte un identifiant de fichier ou un jeton public. `POST share.php` crée ou révoque un lien, avec une durée et un quota optionnels. `GET download.php` livre les octets après contrôle par le serveur.
 
+Les nouveaux imports, y compris par glisser-déposer, sont réservés à la vue « Fichiers ». Passer dans la corbeille laisse les transferts en cours et leur file intacts. Une recherche ou une actualisation qui masque le fichier sélectionné ferme son panneau dans les deux vues. Effacer la recherche ne le rouvre pas.
+
 La recherche et les tris sont locaux. La liste de fichiers est remplacée en bloc à chaque réponse. Les lignes inchangées sont réutilisées pendant un envoi. Les actualisations automatiques attendent la fin du cycle précédent et se limitent aux comptes autorisés dans les onglets visibles. Les lectures de liste et de liens ont un délai maximal de 30 secondes chacune. Seule la réponse la plus récente pour la vue ou la sélection courante est appliquée.
 
 Le client Auth conserve son état en mémoire. La connexion et la liste restent utilisables si le stockage local est indisponible. Les fichiers et les droits restent sous la responsabilité de l’API. Aucun cache de session ou de liste hors ligne ni abonnement Mercure.
