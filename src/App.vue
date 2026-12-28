@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { Box, Check, Copy, Download, File, Folder, LogOut, RefreshCw, RotateCcw, Search, Trash2, Upload, X } from "@lucide/vue";
-import { ApiError, auth, request, transfer, type Item, type Session, type Share, type Stats, type Transfer } from "./box";
+import { ApiError, auth, request, transfer, type Item, type Session, type Share, type Stats } from "./box";
+import { forget, type Transfer } from "./resume";
 
 const publicToken = new URLSearchParams(location.search).get("share") ?? location.pathname.match(/^\/s\/([a-f0-9]{40})(?:\/|$)/i)?.[1];
 const session = ref<Session>(), publicShare = ref<Share>(), stats = ref<Stats>();
@@ -130,9 +131,14 @@ async function copy(url: string) {
 }
 function enqueue(list?: FileList | null) {
   if (!list || !session.value?.is_admin) return;
-  for (const file of list) jobs.value.push({file, id: crypto.randomUUID().replaceAll("-", ""), offset: 0});
+  const owner = Number(session.value.user?.id);
+  for (const file of list) jobs.value.push({file, owner, id: crypto.randomUUID().replaceAll("-", ""), offset: 0});
   if (input.value) input.value.value = "";
   if (!sending.value) void send();
+}
+function cancel() {
+  const job = jobs.value.shift();
+  if (job) forget(job);
 }
 async function send() {
   if (sending.value) return;
@@ -203,14 +209,14 @@ onUnmounted(() => { clearInterval(timer); controller?.abort(); });
         <div class="line">
           <button :disabled="busy" @click="view(!trash)"><Folder v-if="trash"/><Trash2 v-else/>{{ trash ? "Fichiers" : "Corbeille" }}</button>
           <input ref="input" type="file" hidden multiple @change="enqueue(input?.files)"/>
-          <button v-if="!trash" class="primary" @click="input?.click()"><Upload />Importer</button>
+          <button v-if="!trash" class="primary" title="Pour reprendre un envoi interrompu, sélectionnez à nouveau le même fichier." @click="input?.click()"><Upload />Importer</button>
         </div>
       </section>
       <section v-if="jobs.length" class="panel transfer" aria-live="polite">
-        <span>{{ jobs[0].file.name }} · {{ size(jobs[0].offset) }} / {{ size(jobs[0].file.size) }}</span>
-        <progress :value="jobs[0].offset" :max="jobs[0].file.size || 1"></progress>
+        <span>{{ jobs[0].file.name }} · {{ jobs[0].checked != null ? "Vérification · " : "" }}{{ size(jobs[0].checked ?? jobs[0].offset) }} / {{ size(jobs[0].file.size) }}</span>
+        <progress :value="jobs[0].checked ?? jobs[0].offset" :max="jobs[0].file.size || 1"></progress>
         <button v-if="sending" @click="controller?.abort()">Pause</button>
-        <template v-else><button @click="send">Reprendre</button><button @click="jobs.shift()">Annuler</button></template>
+        <template v-else><button @click="send">Reprendre</button><button @click="cancel">Annuler</button></template>
       </section>
       <div class="desk" :class="{split: current}">
         <section class="panel shelf" @dragover.prevent @drop.prevent="enqueue($event.dataTransfer?.files)">

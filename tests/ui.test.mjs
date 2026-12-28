@@ -77,3 +77,81 @@ test("session and project under mobile and desktop viewports, fully mocked", asy
   await page.getByRole("link",{name:"Télécharger"}).waitFor();
   assert.deepEqual(errors, []);
 });
+
+test("resume after closing a tab uses the server offset and verifies the entire file and owner", async t => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
+  t.after(() => browser.close());
+  const context = await browser.newContext({serviceWorkers:"block"});
+  const local = "https://ui.example.test";
+  const block = 1048576;
+  const original = Buffer.alloc(block * 3 + 19, 5);
+  const changed = Buffer.from(original);
+  changed[block+10] = 6;
+  const name = "unpublished.bin";
+  let owner = 1;
+  let stop = true;
+  const seen = [];
+  const errors = [];
+  const headers = {"Access-Control-Allow-Origin":local, "Access-Control-Allow-Credentials":"true"};
+  await context.route("**/*", async route => {
+    const req = route.request();
+    const url = new URL(req.url());
+    if (url.origin === local) {
+      if (url.pathname==="/") return route.fulfill({path:"dist/index.html"});
+      if (/^\/assets\/[\w.-]+$/.test(url.pathname)) return route.fulfill({path:"dist"+url.pathname});
+      return route.abort();
+    }
+    const ok = data => route.fulfill({headers,json:{success:true,data}});
+    if (url.pathname.endsWith("auth.php")) return ok({authenticated:true,is_admin:true,user:{id:owner,username:"Test"}});
+    if (url.pathname.endsWith("list.php")) return ok({files:[]});
+    if (!url.pathname.endsWith("upload.php")) return route.abort();
+    const form = await new Response(req.postDataBuffer(),{headers:{"Content-Type":req.headers()["content-type"]}}).formData();
+    const id = form.get("upload");
+    const offset = Number(form.get("offset"));
+    seen.push({id,offset});
+    if (stop) return route.fulfill({status:400,headers,json:{success:false,error:"Interruption de test"}});
+    if (offset === 0) return ok({offset:3*block});
+    return ok({offset:original.length,file:{id:2,name}});
+  });
+  async function open(buffer) {
+    const page = await context.newPage();
+    page.setDefaultTimeout(7000);
+    page.on("pageerror",err=>errors.push(err.message));
+    await page.goto(local);
+    await page.locator('input[type="file"]').setInputFiles({name,mimeType:"application/octet-stream",buffer});
+    await page.getByText(stop ? "Interruption de test" : "Envoi terminé.").waitFor();
+    return page;
+  }
+  const markers = page => page.evaluate(() => Object.entries(localStorage).filter(([key])=>key.startsWith("shinedebox:resume:")));
+  let page = await open(original);
+  const first = seen[0].id;
+  const saved = await markers(page);
+  assert.equal(saved.length,1);
+  assert.ok(!JSON.stringify(saved).includes(name));
+  await page.close();
+  page = await open(changed);
+  assert.notEqual(first,seen.at(-1).id);
+  await page.getByRole("button",{name:"Annuler"}).click();
+  assert.deepEqual(await markers(page),saved);
+  await page.close();
+  owner=2;
+  page=await open(original);
+  assert.notEqual(first,seen.at(-1).id);
+  await page.close();
+  owner=1;
+  stop=false;
+  page=await open(original);
+  assert.deepEqual(seen.slice(-2),[{id:first,offset:0},{id:first,offset:3*block}]);
+  assert.equal((await markers(page)).length,1);
+  await page.close();
+  owner=2;
+  const oldId = seen[2].id;
+  await context.addInitScript(()=>{
+    for (const key of Object.keys(localStorage)) if (key.startsWith("shinedebox:resume:"))
+      localStorage.setItem(key,localStorage.getItem(key).split(":")[0]+":"+(Date.now()-8*86400000));
+  });
+  page=await open(original);
+  assert.notEqual(seen.at(-1).id,oldId);
+  assert.deepEqual(await markers(page),[]);
+  assert.deepEqual(errors,[]);
+});

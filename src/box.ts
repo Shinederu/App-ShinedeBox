@@ -1,3 +1,4 @@
+import { chunkSize, prepare, forget, hex, type Transfer } from "./resume";
 import { createAuthClient } from "@shinederu/auth-core";
 
 export const auth = createAuthClient({
@@ -51,16 +52,16 @@ export async function request<T>(path: string, data?: object, signal?: AbortSign
 }
 
 type Ack = {offset: number; file?: Item};
-export type Transfer = {file: File; id: string; offset: number};
 
 export async function transfer(job: Transfer, signal: AbortSignal) {
-  const chunkSize = 1048576;
   if (!job.file.size) throw Error("Ce fichier est vide.");
+  await prepare(job, signal);
   while (job.offset < job.file.size) {
     signal.throwIfAborted();
     const chunk = job.file.slice(job.offset, job.offset + chunkSize);
-    const digest = await crypto.subtle.digest("SHA-256", await chunk.arrayBuffer());
-    const sha = Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, "0")).join("");
+    const start = (job.offset / chunkSize) * 32;
+    const sha = hex(job.digests?.subarray(start, start + 32)
+      ?? new Uint8Array(await crypto.subtle.digest("SHA-256", await chunk.arrayBuffer())));
     const form = new FormData();
     form.set("upload", job.id);
     form.set("name", job.file.name);
@@ -77,6 +78,7 @@ export async function transfer(job: Transfer, signal: AbortSignal) {
           throw new ApiError("Impossible de vérifier la progression de l’envoi.", 400);
         }
         job.offset = ack.offset;
+        if (ack.file) forget(job);
         break;
       } catch (error) {
         if (signal.aborted || attempt >= 2 || (error instanceof ApiError && error.status < 500)) throw error;
