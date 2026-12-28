@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, shallowRef } from "vue";
 import { Box, Check, Copy, Download, File, Folder, LogOut, RefreshCw, RotateCcw, Search, Trash2, Upload, X } from "@lucide/vue";
 import { ApiError, auth, request, transfer, type Item, type Session, type Share, type Stats } from "./box";
 import { forget, type Transfer } from "./resume";
 
 const publicToken = new URLSearchParams(location.search).get("share") ?? location.pathname.match(/^\/s\/([a-f0-9]{40})(?:\/|$)/i)?.[1];
 const session = ref<Session>(), publicShare = ref<Share>(), stats = ref<Stats>();
-const files = ref<Item[]>([]), shares = ref<Share[]>([]), jobs = ref<Transfer[]>([]);
+const files = shallowRef<Item[]>([]), shares = shallowRef<Share[]>([]), jobs = ref<Transfer[]>([]);
 const busy = ref(false), sending = ref(false), loading = ref(true), trash = ref(false);
 const notice = ref(""), username = ref(""), password = ref(""), filter = ref(""), sort = ref("recent");
 const selected = ref<number>(), days = ref<number>(), limit = ref<number>();
@@ -14,29 +14,36 @@ const current = computed(() => files.value.find(file => file.id === selected.val
 const input = ref<HTMLInputElement>();
 let controller: AbortController | undefined;
 let revision = 0;
-const sorted = computed(() => files.value.filter(file => file.name.toLowerCase().includes(filter.value.trim().toLowerCase()))
-  .sort((a, b) => {
-    const name = a.name.localeCompare(b.name, "fr", { numeric: true });
-    const recent = (b.deleted_at || b.created_at).localeCompare(a.deleted_at || a.created_at) || b.id - a.id;
-    switch (sort.value) {
-      case "name": return name;
-      case "reverse": return -name;
-      case "large": return b.size - a.size;
-      case "small": return a.size - b.size;
-      case "old": return -recent;
-      default: return recent;
-    }
-  }));
+let linkRevision = 0;
+const names = new Intl.Collator("fr", { numeric: true });
+const sizes = new Intl.NumberFormat("fr-CH", { maximumFractionDigits: 1 });
+const dates = new Intl.DateTimeFormat("fr-CH", { dateStyle: "medium" });
+const recent = (a: Item, b: Item) =>
+  (b.deleted_at || b.created_at).localeCompare(a.deleted_at || a.created_at) || b.id - a.id;
+const sorted = computed(() => {
+  const query = filter.value.trim().toLowerCase();
+  const items = query ? files.value.filter(file => file.name.toLowerCase().includes(query)) : files.value.slice();
+  switch (sort.value) {
+    case "name": return items.sort((a, b) => names.compare(a.name, b.name));
+    case "reverse": return items.sort((a, b) => names.compare(b.name, a.name));
+    case "large": return items.sort((a, b) => b.size - a.size);
+    case "small": return items.sort((a, b) => a.size - b.size);
+    case "old": return items.sort((a, b) => recent(b, a));
+    default: return items.sort(recent);
+  }
+});
 
 function size(bytes: number) {
   const scale = Math.min(4, Math.max(0, Math.floor(Math.log2(bytes || 1) / 10)));
-  return (bytes / (1024 ** scale)).toLocaleString("fr-CH", { maximumFractionDigits: 1 }) + " " + ["o", "Ko", "Mo", "Go", "To"][scale];
+  return sizes.format(bytes / (1024 ** scale)) + " " + ["o", "Ko", "Mo", "Go", "To"][scale];
 }
 function date(value: string) {
-  return new Date(value.replace(" ", "T")).toLocaleDateString("fr-CH", {dateStyle: "medium"});
+  const day = new Date(value.replace(" ", "T"));
+  return Number.isNaN(day.getTime()) ? day.toString() : dates.format(day);
 }
 function clear() {
   revision++;
+  linkRevision++;
   controller?.abort();
   session.value = undefined;
   selected.value = undefined;
@@ -61,8 +68,15 @@ async function run(action: () => Promise<void>) {
 }
 async function refresh() {
   const id = ++revision;
-  const data = await request<{files: Item[], stats: Stats}>("list.php" + (trash.value ? "?view=trash" : ""));
+  let data: { files: Item[]; stats: Stats };
+  try {
+    data = await request("list.php" + (trash.value ? "?view=trash" : ""), undefined, AbortSignal.timeout(30000));
+  } catch (error) {
+    if (id === revision) throw error;
+    return;
+  }
   if (id !== revision) return;
+  if (!Array.isArray(data?.files)) throw Error("La liste de fichiers est indisponible.");
   files.value = data.files;
   stats.value = data.stats;
   if (!current.value) selected.value = undefined;
@@ -76,7 +90,7 @@ async function start() {
   const account = await request<Session>("auth.php?action=status");
   if (session.value?.user?.id !== account.user?.id || !account.is_admin) clear();
   session.value = account;
-  if (account.is_admin) await refresh();
+  if (account.authenticated && account.is_admin) await refresh();
 }
 async function login() {
   const response = await auth.login({ username: username.value.trim(), password: password.value });
@@ -99,8 +113,13 @@ function view(bin: boolean) {
   void run(refresh);
 }
 async function loadLinks(fileId: number) {
-  const data = await request<{shares: Share[]}>("share.php?id=" + fileId);
-  if (selected.value === fileId) shares.value = data.shares;
+  const id = ++linkRevision;
+  try {
+    const data = await request<{shares: Share[]}>("share.php?id=" + fileId, undefined, AbortSignal.timeout(30000));
+    if (id === linkRevision && selected.value === fileId) shares.value = data.shares;
+  } catch (error) {
+    if (id === linkRevision && selected.value === fileId) throw error;
+  }
 }
 function select(file: Item) {
   selected.value = file.id;
@@ -161,14 +180,16 @@ async function send() {
   }
 }
 let timer: number;
+let polling = false;
 onMounted(() => {
   void run(start);
-  if (!publicToken) timer = window.setInterval(() => {
-    if (!document.hidden && session.value?.authenticated && !busy.value) void startPolling();
-  }, 15000);
+  if (!publicToken) timer = window.setInterval(startPolling, 15000);
 });
 async function startPolling() {
+  if (document.hidden || polling || busy.value || !session.value?.authenticated || !session.value.is_admin) return;
+  polling = true;
   try { await refresh(); } catch (error) { report(error); }
+  finally { polling = false; }
 }
 onUnmounted(() => { clearInterval(timer); controller?.abort(); });
 </script>
@@ -230,7 +251,7 @@ onUnmounted(() => { clearInterval(timer); controller?.abort(); });
             <button aria-label="Actualiser" :disabled="busy" @click="run(refresh)"><RefreshCw /></button>
           </div>
           <p v-if="!trash && !filter" class="drop">Glissez vos fichiers ici ou utilisez le bouton Importer.</p>
-          <button v-for="file in sorted" :key="file.id" class="row" :aria-pressed="file.id === selected" @click="select(file)">
+          <button v-for="file in sorted" :key="file.id" v-memo="[file, file.id === selected]" class="row" :aria-pressed="file.id === selected" @click="select(file)">
             <File/><strong>{{ file.name }}</strong><span>{{ size(file.size) }}</span>
             <span>{{ date(file.deleted_at || file.created_at) }}</span>
           </button>

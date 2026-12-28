@@ -155,3 +155,72 @@ test("resume after closing a tab uses the server offset and verifies the entire 
   assert.deepEqual(await markers(page),[]);
   assert.deepEqual(errors,[]);
 });
+
+test("sorts, filters and polls only for authorized users without browser storage", async t => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ serviceWorkers: "block" });
+  page.setDefaultTimeout(5000);
+  const local = "https://ui.example.test";
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "localStorage", { get() { throw new DOMException("Storage disabled"); } });
+    const interval = window.setInterval;
+    window.setInterval = (fn, ms, ...args) => {
+      if (ms !== 15000) return interval(fn, ms, ...args);
+      window.poll = fn;
+      return 0;
+    };
+  });
+  const files = [
+    {id:1, name:"Test10", size:1000, created_at:"2026-01-01"},
+    {id:2, name:"Test2", size:10, created_at:"2026-01-02"},
+    {id:3, name:"Autre", size:100, created_at:"2026-01-02"},
+  ];
+  let allowed = true;
+  let lists = 0;
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  await page.route("**/*", async route => {
+    const { origin, pathname } = new URL(route.request().url());
+    if (origin === local && pathname === "/") return route.fulfill({path:"dist/index.html"});
+    if (origin === local && /^\/assets\/[\w.-]+$/.test(pathname)) return route.fulfill({path:"dist"+pathname});
+    const headers = {"Access-Control-Allow-Origin":local, "Access-Control-Allow-Credentials":"true"};
+    const ok = data => route.fulfill({headers,json:{success:true,data}});
+    if (pathname.endsWith("auth.php")) return ok({authenticated:true, is_admin:allowed, user:{id:1,username:"Test"}});
+    if (pathname.endsWith("list.php")) {
+      if (++lists === 2) {
+        await pending;
+        return route.fulfill({status:403, headers,json:{success:false,error:"Obsolete"}});
+      }
+      return ok({files});
+    }
+    return route.abort();
+  });
+  await page.goto(local);
+  await page.locator(".row").first().waitFor();
+  const order = async () => (await page.locator(".row strong").allTextContents()).join(",");
+  for (const [mode, expected] of Object.entries({
+    recent:"Autre,Test2,Test10", old:"Test10,Test2,Autre", name:"Autre,Test2,Test10",
+    reverse:"Test10,Test2,Autre", large:"Test10,Autre,Test2", small:"Test2,Autre,Test10",
+  })) {
+    await page.getByLabel("Trier").selectOption(mode);
+    assert.equal(await order(), expected);
+  }
+  await page.getByLabel("Rechercher").fill(" TEST ");
+  assert.equal(await order(), "Test2,Test10");
+  const first = page.waitForRequest(req => req.url().endsWith("list.php"));
+  await page.evaluate(() => { window.pendingPoll = window.poll(); });
+  await first;
+  assert.equal(await page.evaluate(() => window.poll().then(() => "skipped")), "skipped");
+  await page.getByLabel("Actualiser").click();
+  await page.locator('[aria-label="Actualiser"]:enabled').waitFor();
+  release();
+  await page.evaluate(() => window.pendingPoll);
+  assert.equal(await order(), "Test2,Test10");
+  assert.equal(lists, 3);
+  allowed = false;
+  await page.reload();
+  await page.getByText("Accès restreint").waitFor();
+  await page.evaluate(() => window.poll());
+  assert.equal(lists, 3);
+});

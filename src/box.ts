@@ -1,8 +1,9 @@
 import { chunkSize, prepare, forget, hex, type Transfer } from "./resume";
-import { createAuthClient } from "@shinederu/auth-core";
+import { createAuthClient, createMemoryStorage } from "@shinederu/auth-core";
 
 export const auth = createAuthClient({
   baseUrl: import.meta.env.VITE_AUTH_API_URL || "https://api.shinederu.ch/auth/",
+  storage: createMemoryStorage(),
 });
 const base = (import.meta.env.VITE_BOX_API_URL || "https://api.shinederu.ch/box").replace(/\/+$/, "");
 
@@ -45,7 +46,7 @@ export async function request<T>(path: string, data?: object, signal?: AbortSign
     headers: data && !multipart ? { "Content-Type": "application/json" } : undefined,
   });
   const envelope = await response.json().catch(() => null);
-  if (!response.ok || !envelope?.success) {
+  if (!response.ok || envelope?.success !== true) {
     throw new ApiError(envelope?.error || "La requête a échoué.", response.status);
   }
   return envelope.data as T;
