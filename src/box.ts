@@ -54,8 +54,14 @@ export async function request<T>(path: string, data?: object, signal?: AbortSign
 
 type Ack = {offset: number; file?: Item};
 
+export const maxFileSizeGo = 100;
+export function exceedsFileLimit(file: File) {
+  return file.size > maxFileSizeGo * 1024 ** 3;
+}
+
 export async function transfer(job: Transfer, signal: AbortSignal) {
   if (!job.file.size) throw Error("Ce fichier est vide.");
+  if (exceedsFileLimit(job.file)) throw Error(`Ce fichier dépasse la limite de ${maxFileSizeGo} Go.`);
   await prepare(job, signal);
   while (job.offset < job.file.size) {
     signal.throwIfAborted();

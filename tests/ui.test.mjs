@@ -8,7 +8,11 @@ test("session and project under mobile and desktop viewports, fully mocked", asy
   t.after(() => browser.close());
   const page = await browser.newPage({ serviceWorkers: "block", viewport: { width: 390, height: 844 } });
   page.setDefaultTimeout(5000);
-  page.on("dialog", dialog => dialog.accept());
+  let confirmation;
+  page.on("dialog", dialog => {
+    confirmation = dialog.message();
+    return dialog.accept();
+  });
   const errors = [];
   page.on("pageerror", err => errors.push(err.message));
   let authenticated = false;
@@ -61,7 +65,10 @@ test("session and project under mobile and desktop viewports, fully mocked", asy
   await noOverflow();
   await page.getByLabel("Mettre à la corbeille").click();
   await page.getByText(/Fichier déplacé/).waitFor();
+  assert.match(confirmation, /liens seront révoqués immédiatement/);
+  assert.match(confirmation, /supprimé définitivement après 30 jours/);
   await page.getByRole("button",{name:"Corbeille"}).click();
+  await page.getByText(/Suppression définitive après 30 jours.*ne réactive pas ses anciens liens/).waitFor();
   await item.click();
   await page.getByRole("button",{name:"Restaurer"}).click();
   await page.getByText(/Fichier restauré/).waitFor();
@@ -260,6 +267,43 @@ async function openLibrary(t, handlers, width) {
   await page.getByRole("button", {name: "Importer"}).waitFor();
   return page;
 }
+
+test("rejects files above 100 GiB before reading any data and accepts the exact limit", async t => {
+  const page = await openLibrary(t, { upload: async () => ({offset: 1, file: {id: 1}}) }, 390);
+  await page.getByText(/Limite de 100 Go par fichier/).waitFor();
+  const uploads = [];
+  page.on("request", request => {
+    if (request.url().endsWith("/upload.php")) uploads.push(request.url());
+  });
+  const pick = bytes => page.locator('input[type="file"]').evaluate((input, bytes) => {
+    const data = new DataTransfer();
+    data.items.add(new File(["x"], "large.bin"));
+    input.files = data.files;
+    const file = input.files[0];
+    Object.defineProperty(file, "size", {value: bytes});
+    // Stop at the first read. Never allocate or hash a large fixture.
+    file.slice = () => { throw Error("Lecture de test"); };
+    input.dispatchEvent(new Event("change", {bubbles: true}));
+  }, bytes);
+  const limit = 100 * 1024 ** 3;
+  await pick(limit + 1);
+  await page.getByRole("status").filter({hasText: /1 fichier refusé.*100 Go/}).waitFor();
+  assert.equal(await page.locator(".transfer").count(), 0);
+  await pick(limit);
+  await page.getByText("Lecture de test").waitFor();
+  assert.deepEqual(uploads, []);
+  await page.getByRole("button", {name: "Annuler"}).click();
+  await page.locator('input[type="file"]').evaluate((input, limit) => {
+    const data = new DataTransfer();
+    data.items.add(new File(["x"], "too-big.bin"));
+    data.items.add(new File(["y"], "small.txt"));
+    input.files = data.files;
+    Object.defineProperty(input.files[0], "size", {value: limit + 1});
+    input.dispatchEvent(new Event("change", {bubbles: true}));
+  }, limit);
+  await page.getByText(/Envoi terminé.*1 fichier refusé/).waitFor();
+  assert.equal(uploads.length, 1);
+});
 
 test("trash rejects new imports without interrupting the current transfer", async t => {
   const names = [];

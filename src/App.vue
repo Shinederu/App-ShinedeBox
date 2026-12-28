@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 import { Box, Check, Copy, Download, File, Folder, LogOut, RefreshCw, RotateCcw, Search, Trash2, Upload, X } from "@lucide/vue";
-import { ApiError, auth, request, transfer, type Item, type Session, type Share, type Stats } from "./box";
+import { ApiError, auth, exceedsFileLimit, maxFileSizeGo, request, transfer, type Item, type Session, type Share, type Stats } from "./box";
 import { forget, type Transfer } from "./resume";
 import { AuthField, AuthForm, createAuthSession, useAuthForm } from "@shinederu/auth-vue";
 
@@ -167,7 +167,7 @@ async function rename(file: Item) {
   await refresh();
 }
 async function toggleTrash(file: Item) {
-  if (!trash.value && !confirm("Mettre ce fichier à la corbeille ? Ses liens seront révoqués définitivement.")) return;
+  if (!trash.value && !confirm("Mettre ce fichier à la corbeille ? Ses liens seront révoqués immédiatement. Sans restauration, le fichier sera supprimé définitivement après 30 jours.")) return;
   await request("delete.php", {id: file.id, action: trash.value ? "restore" : "delete"});
   await refresh();
   notice.value = trash.value ? "Fichier restauré. Les anciens liens restent désactivés." : "Fichier déplacé dans la corbeille.";
@@ -181,6 +181,11 @@ async function copy(url: string) {
   await navigator.clipboard.writeText(url);
   notice.value = "Lien copié.";
 }
+let rejectedCount = 0;
+function rejectedMessage() {
+  const count = rejectedCount === 1 ? "1 fichier refusé" : `${rejectedCount} fichiers refusés`;
+  return `${count}. La limite est de ${maxFileSizeGo} Go par fichier.`;
+}
 function enqueue(list?: FileList | null) {
   if (!list?.length || !session.value?.is_admin) return;
   if (trash.value) {
@@ -189,9 +194,14 @@ function enqueue(list?: FileList | null) {
     return;
   }
   const owner = Number(session.value.user?.id);
-  for (const file of list) jobs.value.push({file, owner, id: crypto.randomUUID().replaceAll("-", ""), offset: 0});
+  const accepted = Array.from(list).filter(file => !exceedsFileLimit(file));
+  const rejected = list.length - accepted.length;
+  if (!jobs.value.length) rejectedCount = 0;
+  rejectedCount += rejected;
+  for (const file of accepted) jobs.value.push({file, owner, id: crypto.randomUUID().replaceAll("-", ""), offset: 0});
   if (input.value) input.value.value = "";
-  if (!sending.value) void send();
+  if (accepted.length && !sending.value) void send();
+  if (rejected) notice.value = rejectedMessage();
 }
 function cancel() {
   const job = jobs.value.shift();
@@ -209,7 +219,7 @@ async function send() {
       local.signal.throwIfAborted();
       jobs.value.shift();
     }
-    notice.value = "Envoi terminé.";
+    notice.value = rejectedCount ? `Envoi terminé. ${rejectedMessage()}` : "Envoi terminé.";
     await refresh();
   } catch (error) {
     if (!local.signal.aborted) report(error);
@@ -268,7 +278,7 @@ onUnmounted(() => { stopSession?.(); clearInterval(timer); controller?.abort(); 
       <section class="heading line">
         <div>
           <h1>{{ trash ? "Corbeille" : "Fichiers" }}</h1>
-          <p v-if="trash">La restauration vérifie le fichier et laisse les anciens liens désactivés.</p>
+          <p v-if="trash">Suppression définitive après 30 jours dans la corbeille. Restaurer un fichier ne réactive pas ses anciens liens.</p>
           <p v-else-if="stats">{{ stats.file_count }} fichiers · {{ size(stats.total_size) }} · {{ stats.active_share_count }} liens actifs · {{ stats.total_downloads }} téléchargements</p>
         </div>
         <div class="line">
@@ -294,7 +304,7 @@ onUnmounted(() => { stopSession?.(); clearInterval(timer); controller?.abort(); 
             </select>
             <button aria-label="Actualiser" :disabled="busy" @click="run(refresh)"><RefreshCw /></button>
           </div>
-          <p v-if="!trash && !filter" class="drop">Glissez vos fichiers ici ou utilisez le bouton Importer.</p>
+          <p v-if="!trash && !filter" class="drop">Glissez vos fichiers ici ou cliquez sur Importer. Limite de {{ maxFileSizeGo }} Go par fichier.</p>
           <button v-for="file in sorted" :key="file.id" v-memo="[file, file.id === selected]" class="row" :aria-pressed="file.id === selected" @click="select(file)">
             <File/><strong>{{ file.name }}</strong><span>{{ size(file.size) }}</span>
             <span>{{ date(file.deleted_at || file.created_at) }}</span>
