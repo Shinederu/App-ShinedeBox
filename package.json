@@ -10,7 +10,7 @@
     "test:ui": "node --test tests/ui.test.mjs"
   },
   "dependencies": {
-    "@shinederu/auth-core": "file:packages/shinederu-auth-core-0.2.0.tgz",
+    "@shinederu/auth-core": "file:packages/shinederu-auth-core-0.3.0.tgz",
     "vue": "3.5.48",
     "@lucide/vue": "1.95.0"
   },

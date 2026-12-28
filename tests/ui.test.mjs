@@ -35,6 +35,7 @@ test("session and project under mobile and desktop viewports, fully mocked", asy
     if (action === "login") authenticated = true;
     if (action === "logout") authenticated = false;
     const reply = data => route.fulfill({ headers, json: { success: true, data } });
+    if (action === "sessionActivity") return reply({ active: authenticated });
     if (path.includes("/auth/")) return reply({ user });
     if (action === "status") return reply({ authenticated, user, is_admin: true });
     if (path.endsWith("list.php")) return reply({ files: (url.searchParams.has("view")===trash) ? [file] : [],
@@ -73,7 +74,11 @@ test("session and project under mobile and desktop viewports, fully mocked", asy
   await page.getByLabel("Se déconnecter").click();
   await page.getByRole("button",{name:"Se connecter"}).waitFor();
   assert.equal(authenticated, false);
+  const activity = page.waitForResponse(response =>
+    new URL(response.url()).pathname.startsWith("/auth/") &&
+    response.request().method() === "POST" && response.request().postDataJSON().action === "sessionActivity");
   await page.goto(local+"/s/"+"a".repeat(40));
+  assert.equal((await (await activity).json()).data.active, false);
   await page.getByRole("link",{name:"Télécharger"}).waitFor();
   assert.deepEqual(errors, []);
 });
@@ -102,6 +107,7 @@ test("resume after closing a tab uses the server offset and verifies the entire 
       return route.abort();
     }
     const ok = data => route.fulfill({headers,json:{success:true,data}});
+    if (url.pathname.startsWith("/auth/") && req.postDataJSON()?.action === "sessionActivity") return ok({active:true});
     if (url.pathname.endsWith("auth.php")) return ok({authenticated:true,is_admin:true,user:{id:owner,username:"Test"}});
     if (url.pathname.endsWith("list.php")) return ok({files:[]});
     if (!url.pathname.endsWith("upload.php")) return route.abort();
@@ -186,6 +192,7 @@ test("sorts, filters and polls only for authorized users without browser storage
     if (origin === local && /^\/assets\/[\w.-]+$/.test(pathname)) return route.fulfill({path:"dist"+pathname});
     const headers = {"Access-Control-Allow-Origin":local, "Access-Control-Allow-Credentials":"true"};
     const ok = data => route.fulfill({headers,json:{success:true,data}});
+    if (pathname.startsWith("/auth/") && route.request().postDataJSON()?.action === "sessionActivity") return ok({active:true});
     if (pathname.endsWith("auth.php")) return ok({authenticated:true, is_admin:allowed, user:{id:1,username:"Test"}});
     if (pathname.endsWith("list.php")) {
       if (++lists === 2) {
